@@ -1,11 +1,14 @@
+
 pipeline {
     agent none
 
     options {
         timestamps()
+        timeout(time: 20, unit: 'MINUTES')
     }
 
     stages {
+
         stage('Build and test') {
             agent {
                 label 'build'
@@ -13,7 +16,27 @@ pipeline {
 
             steps {
                 checkout scm
-                sh 'gradle clean test jar'
+
+                echo 'Checking Java and Gradle versions'
+
+                sh '''
+                    java -version
+                    gradle --version
+                '''
+
+                echo 'Building application and running tests'
+
+                retry(2) {
+                    sh 'gradle clean test jar'
+                }
+
+                echo 'Verifying generated JAR'
+
+                sh '''
+                    set -eu
+                    ls -lh build/libs/
+                    test -f build/libs/inventory-service-1.0.0.jar
+                '''
 
                 stash(
                     name: 'app-source',
@@ -28,8 +51,10 @@ pipeline {
 
             post {
                 always {
-                    junit allowEmptyResults: true,
-                          testResults: 'build/test-results/test/*.xml'
+                    junit(
+                        allowEmptyResults: true,
+                        testResults: 'build/test-results/test/*.xml'
+                    )
                 }
             }
         }
@@ -43,11 +68,37 @@ pipeline {
                 unstash 'app-source'
                 unstash 'app-jar'
 
+                echo 'Checking Docker availability'
+
                 sh '''
                     set -eu
-                    IMAGE="internship-inventory:${BUILD_NUMBER}"
+                    docker version
+                    docker info
+                '''
 
-                    docker build -t "$IMAGE" .
+                script {
+                    env.IMAGE = "internship-inventory:${BUILD_NUMBER}"
+                }
+
+                echo "Building Docker image: ${IMAGE}"
+
+                sh '''
+                    set -eu
+                    docker build --pull -t "$IMAGE" .
+                '''
+
+                echo 'Verifying image was created'
+
+                sh '''
+                    set -eu
+                    docker image inspect "$IMAGE"
+                '''
+
+                echo 'Deploying application'
+
+                sh '''
+                    set -eu
+
                     docker rm -f inventory-web 2>/dev/null || true
 
                     docker run -d \
@@ -55,24 +106,40 @@ pipeline {
                       --restart unless-stopped \
                       -p 8080:8080 \
                       "$IMAGE"
+                '''
+
+                echo 'Waiting for application health status'
+
+                sh '''
+                    set -eu
 
                     for i in $(seq 1 30); do
-                      STATUS=$(docker inspect \
-                        --format '{{.State.Health.Status}}' inventory-web)
+                        STATUS=$(docker inspect \
+                          --format '{{.State.Health.Status}}' inventory-web \
+                          2>/dev/null || echo "starting")
 
-                      if [ "$STATUS" = "healthy" ]; then
-                        echo "Deployment is healthy"
-                        exit 0
-                      fi
+                        echo "Health status: $STATUS"
 
-                      sleep 2
+                        if [ "$STATUS" = "healthy" ]; then
+                            echo "Deployment is healthy"
+                            exit 0
+                        fi
+
+                        if [ "$STATUS" = "unhealthy" ]; then
+                            echo "Application is unhealthy"
+                            docker logs inventory-web || true
+                            exit 1
+                        fi
+
+                        sleep 2
                     done
 
                     docker logs inventory-web || true
-                    echo "Container did not become healthy"
+                    echo "Application health check timed out"
                     exit 1
                 '''
             }
         }
     }
 }
+
